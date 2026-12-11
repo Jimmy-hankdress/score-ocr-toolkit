@@ -196,7 +196,9 @@ class TestImportFileToImageAndSymbols:
         assert ".docx" in SUPPORTED_EXTENSIONS
         assert ".txt" in SUPPORTED_EXTENSIONS
         assert ".json" in SUPPORTED_EXTENSIONS
-        assert len(SUPPORTED_EXTENSIONS) == len(SUPPORTED_IMAGE_EXTENSIONS) + 4  # pdf, docx, txt, json
+        assert ".musicxml" in SUPPORTED_EXTENSIONS
+        assert ".mxl" in SUPPORTED_EXTENSIONS
+        assert len(SUPPORTED_EXTENSIONS) == len(SUPPORTED_IMAGE_EXTENSIONS) + 6  # pdf, docx, txt, json, musicxml, mxl
 
 
 class TestEdgeCases:

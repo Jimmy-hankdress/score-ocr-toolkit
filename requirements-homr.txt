@@ -1,1 +1,4 @@
-homr[cpu]
+# HOMR 五線譜 OMR 引擎（T024 整合，固定版本）
+# 以獨立子程序執行（homr CLI），不 import 其程式碼。
+# 模型權重於首次執行時由 homr 自行下載（checkpoint 509）。
+homr[cpu]==0.7.1

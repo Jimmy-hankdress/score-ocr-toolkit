@@ -343,8 +343,14 @@ def _draw_jianpu_tokens(
             page.draw_bezier(p1, c1, c2, p4, color=color_ink, width=0.9)
 
 
-def export_score_to_pdf(doc_data: Dict[str, Any]) -> bytes:
-    """接收 ScoreDocument dict，使用 PyMuPDF 直接繪製高解析度繁體中文簡譜 PDF（bytes）。"""
+def export_score_to_pdf(doc_data: Any) -> bytes:
+    """接收 ScoreDocument 或其 dict，使用 PyMuPDF 直接繪製高解析度繁體中文簡譜 PDF（bytes）。
+
+    EXPORTERS 統一以 ScoreDocument 呼叫 renderer；先前本函式只接受
+    dict，導致 PDF 匯出必崩（階段三 FR-05 實測 AttributeError）。
+    """
+    if not isinstance(doc_data, dict):
+        doc_data = doc_data.to_dict()
     reg_path, bold_path = _find_cjk_font_paths()
     font_reg = pymupdf.Font(fontfile=reg_path) if reg_path else pymupdf.Font("helv")
     font_bold = pymupdf.Font(fontfile=bold_path) if bold_path else font_reg

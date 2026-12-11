@@ -31,9 +31,12 @@ ALLOWED_IMPORT_EXT = {
     ".tsv",
     ".txt",
     ".json",
+    ".musicxml",
+    ".mxl",
 }
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".heic"}
 TEXTUAL_EXT = {".son", ".csv", ".tsv", ".txt", ".json"}
+MUSICXML_EXT = {".musicxml", ".mxl"}
 
 MAX_IMPORT_BYTES = 200 * 1024 * 1024  # 200 MB 上限
 

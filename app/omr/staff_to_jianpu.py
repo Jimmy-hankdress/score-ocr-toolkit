@@ -64,10 +64,14 @@ def _load_pages_gray(source: Path, kind: str, dpi: int = 300, max_pages: int | N
 
 
 def _detect_staves_from_bw(bw: np.ndarray) -> list[list[int]]:
-    """從二值化影像（True=墨水）偵測所有 5 線等距五線譜群組（排除 6 線吉他 TAB 譜）。"""
+    """從二值化影像（True=墨水）偵測所有 5 線等距五線譜群組（排除 6 線吉他 TAB 譜）。
+
+    T024：改以線距中位數切 run（與 is_staff_score 同邏輯），
+    支援高解析度渲染譜（線距 >25px）與鋼琴大譜表。
+    """
     h, w = bw.shape
     row = bw.sum(axis=1)
-    dark = row >= int(w * 0.35)
+    dark = row >= int(w * 0.30)
     lines: list[int] = []
     i = 0
     while i < h:
@@ -79,61 +83,106 @@ def _detect_staves_from_bw(bw: np.ndarray) -> list[list[int]]:
             i = j + 1
         else:
             i += 1
-    clusters: list[list[int]] = []
-    for y in lines:
-        if clusters and y - clusters[-1][-1] <= 25:
-            clusters[-1].append(y)
+    if len(lines) < 5:
+        return []
+    gaps = [lines[k + 1] - lines[k] for k in range(len(lines) - 1)]
+    sp = float(np.median(gaps))
+    if sp < 3:
+        return []
+    runs: list[list[int]] = [[lines[0]]]
+    for k, gap in enumerate(gaps):
+        if 0.55 * sp <= gap <= 1.7 * sp:
+            runs[-1].append(lines[k + 1])
         else:
-            clusters.append([y])
+            runs.append([lines[k + 1]])
     staves: list[list[int]] = []
-    for cl in clusters:
-        if len(cl) == 5:
-            gaps = [cl[m + 1] - cl[m] for m in range(4)]
-            avg = sum(gaps) / 4.0
-            if avg >= 6 and all(abs(gp - avg) <= max(1.5, avg * 0.25) for gp in gaps):
-                staves.append(cl)
+    for run in runs:
+        if len(run) == 5:
+            gs = [run[m + 1] - run[m] for m in range(4)]
+            if max(gs) <= min(gs) * 1.5 + 1:
+                staves.append(run)
     return staves
 
 
 def is_staff_score(source: Path, kind: str) -> bool:
-    """快速判斷輸入檔案是否為五線譜（而非簡譜或六線譜＋簡譜混排）。"""
+    """快速判斷輸入檔案是否為五線譜（而非簡譜或六線譜＋簡譜混排）。
+
+    T024 修正：舊版以固定 25px 分群且要求 >=2 組五線，對高解析度
+    渲染譜（線距 >25px）與鋼琴大譜表（雙 5 線被併成 10 線群）全數誤判。
+    改以線距中位數為基準切 run：5 線等距 run = 五線譜系統；
+    >=6 線等距 run = TAB。偵測到五線系統且無 TAB run 即判五線譜。
+    """
     try:
         pages = _load_pages_gray(source, kind, dpi=300, max_pages=1)
         if not pages:
             return False
         g = pages[0]
-        bw = g < 165
-        h, w = bw.shape
-        row = bw.sum(axis=1)
-        dark = row >= int(w * 0.35)
+        # 照片譜常有 1–3° 傾斜，水平投影會把譜線抹成寬帶；先以投影
+        # 剖面搜尋最佳旋轉角去傾斜（縮圖搜尋、全圖旋轉）。
+        try:
+            small = cv2.resize(g, (min(1200, g.shape[1]), int(g.shape[0] * min(1200, g.shape[1]) / g.shape[1])))
+            sbw = (small < 200).astype(np.float32)
+            best_ang, best_score = 0.0, -1.0
+            for ang in np.arange(-4.0, 4.01, 0.5):
+                m = cv2.getRotationMatrix2D((small.shape[1] / 2, small.shape[0] / 2), float(ang), 1.0)
+                rot = cv2.warpAffine(sbw, m, (small.shape[1], small.shape[0]))
+                score = float((rot.sum(axis=1) ** 2).sum())
+                if score > best_score:
+                    best_ang, best_score = float(ang), score
+            if abs(best_ang) >= 0.5:
+                m = cv2.getRotationMatrix2D((g.shape[1] / 2, g.shape[0] / 2), best_ang, 1.0)
+                g = cv2.warpAffine(g, m, (g.shape[1], g.shape[0]), borderValue=255)
+        except Exception:
+            pass
+        h, w = g.shape
+
+        def _find_lines(thresh: int, frac: float) -> list[int]:
+            bw = g < thresh
+            row = bw.sum(axis=1)
+            dark = row >= int(w * frac)
+            found: list[int] = []
+            i = 0
+            while i < h:
+                if dark[i]:
+                    j = i
+                    while j + 1 < h and dark[j + 1]:
+                        j += 1
+                    found.append((i + j) // 2)
+                    i = j + 1
+                else:
+                    i += 1
+            return found
+
+        # 照片譜（傾斜/雜訊）水平投影較弱，逐級放寬門檻
         lines: list[int] = []
-        i = 0
-        while i < h:
-            if dark[i]:
-                j = i
-                while j + 1 < h and dark[j + 1]:
-                    j += 1
-                lines.append((i + j) // 2)
-                i = j + 1
+        for thresh, frac in ((165, 0.30), (190, 0.20), (210, 0.12)):
+            lines = _find_lines(thresh, frac)
+            if len(lines) >= 5:
+                break
+        if len(lines) < 5:
+            return False
+        gaps = [lines[k + 1] - lines[k] for k in range(len(lines) - 1)]
+        sp = float(np.median(gaps))
+        if sp < 3:
+            return False
+        runs: list[list[int]] = [[lines[0]]]
+        for k, gap in enumerate(gaps):
+            if 0.55 * sp <= gap <= 1.7 * sp:
+                runs[-1].append(lines[k + 1])
             else:
-                i += 1
-        clusters: list[list[int]] = []
-        for y in lines:
-            if clusters and y - clusters[-1][-1] <= 25:
-                clusters[-1].append(y)
-            else:
-                clusters.append([y])
-        five_line_count = 0
-        six_plus_count = 0
-        for cl in clusters:
-            if len(cl) == 5:
-                gaps = [cl[m + 1] - cl[m] for m in range(4)]
-                avg = sum(gaps) / 4.0
-                if avg >= 6 and all(abs(gp - avg) <= max(1.5, avg * 0.25) for gp in gaps):
-                    five_line_count += 1
-            elif len(cl) >= 6:
-                six_plus_count += 1
-        return five_line_count >= 2 and six_plus_count == 0
+                runs.append([lines[k + 1]])
+
+        def _uniform(run: list[int]) -> bool:
+            if len(run) < 2:
+                return False
+            gs = [run[m + 1] - run[m] for m in range(len(run) - 1)]
+            return max(gs) <= min(gs) * 1.5 + 1
+
+        staff_runs = sum(1 for r in runs if len(r) == 5 and _uniform(r))
+        tab_runs = sum(1 for r in runs if len(r) >= 6 and _uniform(r))
+        # 鋼琴譜偶有附加線併入形成 6 線 run；多個五線系統時以五線為準。
+        # TAB 譜只有 6 線 run、無 5 線 run，仍正確排除。
+        return staff_runs >= 2 or (staff_runs >= 1 and tab_runs == 0)
     except Exception:
         return False
 

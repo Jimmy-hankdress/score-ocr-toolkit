@@ -10,7 +10,7 @@ from src.ocr.recognizer import Symbol
 # 支援的副檔名清單
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff", ".tif"}
 SUPPORTED_EXTENSIONS = (
-    SUPPORTED_IMAGE_EXTENSIONS | {".pdf", ".docx", ".txt", ".json"}
+    SUPPORTED_IMAGE_EXTENSIONS | {".pdf", ".docx", ".txt", ".json", ".musicxml", ".mxl"}
 )
 
 
@@ -222,6 +222,59 @@ def import_file_to_image_and_symbols(
             return canvas_img, json_symbols, "json"
         except Exception as e:
             raise RuntimeError(f"解析 JSON 符號失敗: {str(e)}") from e
+
+    # 6. MusicXML 格式 (.musicxml / .mxl)：直接解析音符符號，免 OCR
+    if ext in {".musicxml", ".mxl"}:
+        try:
+            import tempfile
+
+            from src.ocr.note_extractor import parse_musicxml_notes
+
+            if ext == ".mxl":
+                import io as _io
+                import zipfile
+
+                with zipfile.ZipFile(_io.BytesIO(file_bytes)) as zf:
+                    cands = [
+                        n for n in zf.namelist()
+                        if n.lower().endswith((".musicxml", ".xml")) and "container" not in n.lower()
+                    ]
+                    if not cands:
+                        raise ValueError(".mxl 容器內找不到 MusicXML 主檔")
+                    xml_bytes = zf.read(cands[0])
+            else:
+                xml_bytes = file_bytes
+            with tempfile.NamedTemporaryFile(suffix=".musicxml", delete=False) as tf:
+                tf.write(xml_bytes)
+                tmp_path = tf.name
+            try:
+                notes = parse_musicxml_notes(tmp_path)
+            finally:
+                Path(tmp_path).unlink(missing_ok=True)
+            symbols = [
+                Symbol(
+                    id=f"mxl-{idx+1}",
+                    type=n.get("type", "note"),
+                    pitch=n.get("pitch"),
+                    duration=n.get("duration", "quarter"),
+                    x=50 + (idx % 16) * 45,
+                    y=100 + (idx // 16) * 60,
+                    width=20,
+                    height=18,
+                    confidence=1.0,
+                )
+                for idx, n in enumerate(notes)
+            ]
+            if not symbols:
+                raise ValueError("MusicXML 內沒有可解析的音符")
+            max_x = max(s.x + s.width for s in symbols) + 100
+            max_y = max(s.y + s.height for s in symbols) + 100
+            canvas_img = Image.new("RGB", (max(1000, max_x), max(700, max_y)), (250, 250, 250))
+            draw = ImageDraw.Draw(canvas_img)
+            draw.text((40, 40), f"MusicXML Imported Score: {filename}", fill=(100, 100, 100))
+            return canvas_img, symbols, "musicxml"
+        except Exception as e:
+            raise RuntimeError(f"解析 MusicXML 失敗: {str(e)}") from e
 
     raise ValueError(f"不支援的檔案格式: {ext}。支援格式包含: {', '.join(sorted(SUPPORTED_EXTENSIONS))}")
 

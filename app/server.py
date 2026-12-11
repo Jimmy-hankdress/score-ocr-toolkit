@@ -61,12 +61,15 @@ _engine_lock = threading.Lock()
 
 
 def engine_status(refresh: bool = False) -> dict:
-    from .omr import scoreforge_engine
+    from .omr import homr_engine, scoreforge_engine
 
     with _engine_lock:
         if refresh or "status" not in _engine_cache:
             _engine_cache["status"] = engine_mod.detect_engine().to_dict()
             _engine_cache["status"]["scoreforge"] = scoreforge_engine.detect_scoreforge()
+            _engine_cache["status"]["homr"] = homr_engine.detect_homr(
+                refresh=refresh
+            ).to_dict()
         return _engine_cache["status"]
 
 

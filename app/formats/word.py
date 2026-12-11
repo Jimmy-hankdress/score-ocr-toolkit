@@ -232,7 +232,10 @@ def _parse_jianpu_runs(note_text: str) -> List[Tuple[str, int]]:
     return runs
 
 
-def export_score_to_docx(doc_data: Dict[str, Any]) -> bytes:
+def export_score_to_docx(doc_data: Any) -> bytes:
+    # EXPORTERS 統一以 ScoreDocument 呼叫；只接受 dict 會必崩（階段三 FR-10 實測）
+    if not isinstance(doc_data, dict):
+        doc_data = doc_data.to_dict()
     """接收 ScoreDocument dict，回傳 .docx 二進位 bytes。"""
     word_doc = docx.Document()
 

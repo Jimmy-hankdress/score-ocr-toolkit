@@ -250,3 +250,22 @@ class TestEdgeCases:
         # 兩者產生的 XML 應相同 (除了可能的屬性順序)
         assert "<step>C</step>" in xml_dict
         assert "<step>C</step>" in xml_dc
+
+
+def test_pdf_export_accepts_score_document():
+    """PDF 匯出器須接受 ScoreDocument（EXPORTERS 統一介面），不可只吃 dict。"""
+    from app.formats.pdf import export_score_to_pdf
+    from app.models import ScoreDocument, ScoreMeasure
+
+    doc = ScoreDocument(title="測試", measures=[ScoreMeasure(noteText="1 2 3 4")])
+    out = export_score_to_pdf(doc)
+    assert out[:4] == b"%PDF"
+
+
+def test_word_export_accepts_score_document():
+    from app.formats.word import export_score_to_word
+    from app.models import ScoreDocument, ScoreMeasure
+
+    doc = ScoreDocument(title="測試", measures=[ScoreMeasure(noteText="1 2 3 4")])
+    out = export_score_to_word(doc)
+    assert out[:2] == b"PK"  # docx = zip

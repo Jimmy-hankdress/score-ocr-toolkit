@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..config import ALLOWED_IMPORT_EXT, IMAGE_EXT, MAX_IMPORT_BYTES, TEXTUAL_EXT
+from ..config import ALLOWED_IMPORT_EXT, IMAGE_EXT, MAX_IMPORT_BYTES, MUSICXML_EXT, TEXTUAL_EXT
 
 PDF_MAGIC = b"%PDF-"
 JPEG_MAGIC = b"\xff\xd8\xff"
@@ -32,7 +32,7 @@ class ValidationError(ValueError):
 
 
 def classify(filename: str) -> tuple[str, str]:
-    """回傳 (kind, ext)；kind ∈ pdf / image / text。"""
+    """回傳 (kind, ext)；kind ∈ pdf / image / text / musicxml。"""
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_IMPORT_EXT:
         allowed = "、".join(sorted(ALLOWED_IMPORT_EXT))
@@ -41,6 +41,8 @@ def classify(filename: str) -> tuple[str, str]:
         return "pdf", ext
     if ext in IMAGE_EXT:
         return "image", ext
+    if ext in MUSICXML_EXT:
+        return "musicxml", ext
     if ext in TEXTUAL_EXT:
         return "text", ext
     raise ValidationError(f"無法判斷檔案類型：{filename}")
@@ -83,6 +85,16 @@ def validate_bytes(filename: str, payload: bytes) -> dict:
             except ImportError:
                 raise ValidationError(
                     "HEIC 解碼器（pillow-heif）未安裝，無法處理 .heic 檔，請改用 JPG／PNG。"
+                )
+    elif kind == "musicxml":
+        if ext == ".mxl":
+            if not payload.startswith(b"PK\x03\x04"):
+                raise ValidationError("MXL signature 驗證失敗：.mxl 應為 ZIP 容器（PK 開頭）。")
+        else:
+            text = decode_text_or_none(payload)
+            if text is None or ("<score-partwise" not in text and "<score-timewise" not in text):
+                raise ValidationError(
+                    "MusicXML signature 驗證失敗：內容找不到 <score-partwise> 根元素，可能副檔名不符或檔案損壞。"
                 )
     else:
         # 文字類：必須能以 UTF-8 / UTF-8-SIG / UTF-16 / Big5 解碼，否則視為未知二進位結構

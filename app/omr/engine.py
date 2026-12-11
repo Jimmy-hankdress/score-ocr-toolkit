@@ -153,6 +153,9 @@ class OcrLine:
     height: int
     lyrics: list[str] = field(default_factory=list)
     chords: list[str] = field(default_factory=list)
+    # TAB 欄補入的弱證據小節線：text 中 '|' token 的序號（0 起），
+    # 小節切分時由拍數裁決是否切分（TAB 符桿欄可能誤入）。
+    weak_bars: list[int] = field(default_factory=list)
 
 
 def run_ocr_lines(

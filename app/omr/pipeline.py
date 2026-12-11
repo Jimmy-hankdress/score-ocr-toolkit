@@ -125,6 +125,8 @@ def run_task(task_id: str) -> ImportResult:
 
         if kind == "text":
             doc, warnings = _run_text(task_id, source, filename)
+        elif kind == "musicxml":
+            doc, warnings = _run_musicxml(task_id, source, filename)
         else:
             doc, warnings = _run_omr(task_id, source, filename, kind)
 
@@ -132,7 +134,7 @@ def run_task(task_id: str) -> ImportResult:
 
         # --- 文字層互補（指南 §4）：capo／原調／出處等 OMR schema 缺位欄位 ---
         # 若已由專屬引擎（pdf-text-chord-lyric / staff-to-jianpu）完整解析，免重複跑文字層掃描
-        if kind != "text" and getattr(doc, "engineMode", "") not in ("pdf-text-chord-lyric", "staff-to-jianpu"):
+        if kind != "text" and getattr(doc, "engineMode", "") not in ("pdf-text-chord-lyric", "staff-to-jianpu", "homr"):
             try:
                 from . import text_layer
 
@@ -198,6 +200,18 @@ def run_task(task_id: str) -> ImportResult:
             _cancelled.discard(task_id)
 
 
+def _run_musicxml(task_id: str, source: Path, filename: str) -> tuple[ScoreDocument, list[str]]:
+    """MusicXML 導入：解析五線譜檔案並轉首調簡譜（免 OCR）。"""
+    from ..formats.musicxml_import import parse_musicxml_document
+
+    _set(task_id, "rasterize", 1.0, "MusicXML 無須轉圖，直接解析")
+    _set(task_id, "omr", 0.3, "解析 MusicXML 並轉簡譜…")
+    doc, warnings = parse_musicxml_document(source.read_bytes(), filename)
+    _set(task_id, "omr", 1.0, f"解析出 {len(doc.measures)} 個小節")
+    db.update_task(task_id, engine_mode=doc.engineMode)
+    return doc, warnings
+
+
 def _run_text(task_id: str, source: Path, filename: str) -> tuple[ScoreDocument, list[str]]:
     _set(task_id, "rasterize", 1.0, "文字類格式無須轉圖，直接進入解析")
     _set(task_id, "omr", 0.3, f"解析 {source.suffix.upper()} 欄位")
@@ -232,10 +246,14 @@ def _run_omr(task_id: str, source: Path, filename: str, kind: str) -> tuple[Scor
             pass
 
     # --- 2) 五線譜自動偵測與首調簡譜單音符轉換 ---
+    # T024：HOMR 為主路線（D009）；HOMR 缺失/失敗時降級自有幾何引擎，
+    # 並在 warnings 誠實標示降級原因（engineMode 顯示實際引擎）。
+    _staff_detected = False
     try:
         from . import staff_to_jianpu
 
         if staff_to_jianpu.is_staff_score(source, kind):
+            _staff_detected = True
             _set(task_id, "rasterize", 1.0, "偵測為五線譜，載入高解析度五線譜頁面…")
             _check_cancel(task_id)
 
@@ -243,15 +261,50 @@ def _run_omr(task_id: str, source: Path, filename: str, kind: str) -> tuple[Scor
                 _check_cancel(task_id)
                 _set(task_id, "omr", ratio, msg)
 
-            doc, staff_warnings = staff_to_jianpu.recognize_staff_to_jianpu_document(
-                source, filename, kind=kind, progress=_staff_progress
-            )
+            from . import homr_engine
+
+            homr_status = homr_engine.detect_homr()
+            if homr_status.available:
+                try:
+                    work_dir = PATHS.work / task_id / "homr"
+                    doc, staff_warnings = homr_engine.recognize_staff_document_homr(
+                        source, filename, kind=kind,
+                        work_dir=work_dir, progress=_staff_progress,
+                    )
+                    _set(task_id, "omr", 1.0, f"HOMR 五線譜辨識完成：{len(doc.measures)} 個小節")
+                    db.update_task(task_id, engine_mode=doc.engineMode)
+                    return doc, staff_warnings
+                except TaskCancelled:
+                    raise
+                except homr_engine.HomrUnavailable as exc:
+                    degrade_note = f"HOMR 辨識失敗（{exc}），已降級使用自有五線譜幾何引擎。"
+            else:
+                degrade_note = (
+                    f"HOMR 引擎未就緒（{homr_status.note}），已降級使用自有五線譜幾何引擎。"
+                )
+
+            try:
+                doc, staff_warnings = staff_to_jianpu.recognize_staff_to_jianpu_document(
+                    source, filename, kind=kind, progress=_staff_progress
+                )
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                # 已確認為五線譜：兩引擎皆失敗時誠實失敗，不落入簡譜路徑產假結果
+                raise RuntimeError(
+                    f"五線譜辨識失敗。{degrade_note}"
+                    f"自有五線譜引擎亦未能完成（{exc}）。"
+                    "原始檔已保留；請確認影像清晰度，或安裝 HOMR 後重試。"
+                ) from exc
+            staff_warnings = [degrade_note, *staff_warnings]
             _set(task_id, "omr", 1.0, f"五線譜轉簡譜完成：{len(doc.measures)} 個小節")
             db.update_task(task_id, engine_mode=doc.engineMode)
             return doc, staff_warnings
     except TaskCancelled:
         raise
     except Exception:
+        if _staff_detected:
+            raise  # 已確認五線譜：誠實失敗，不落入簡譜路徑
         pass
 
     cfg0 = load_user_config()
@@ -527,6 +580,18 @@ def _run_omr(task_id: str, source: Path, filename: str, kind: str) -> tuple[Scor
     if not all_measures:
                 raise RuntimeError("OMR 完成但沒有辨識出任何簡譜小節。本工具第一階段以簡譜（1–7 數字譜）與歌詞、和弦文字辨識為主，不辨識五線譜符頭；請確認來源是簡譜，或改用 CSV／TSV／TXT 導入。原始檔與轉圖結果已保留在 work 目錄以便診斷。")
 
+    if not metadata.get("key"):
+        warnings.append("未偵測到調號標記（1=X），暫以 C 調標示，請在編輯器確認調性。")
+    # engineMode 必須標示實際執行的引擎：ScoreForge 不可用而降級時，
+    # 不得仍標示 scoreforge（2026-12-10 就緒實測發現的標示不誠實問題）。
+    if use_jpeditor:
+        actual_engine_mode = "jpeditor"
+    elif use_orpheus:
+        actual_engine_mode = "orpheus"
+    elif ocr_mode == "legacy":
+        actual_engine_mode = "legacy"
+    else:
+        actual_engine_mode = status.mode  # tesseract-ocr（jianpu2 幾何分析）
     doc = ScoreDocument(
         title=str(metadata.get("title") or Path(filename).stem),
         lyricist=str(metadata.get("lyricist", "")),
@@ -534,7 +599,7 @@ def _run_omr(task_id: str, source: Path, filename: str, kind: str) -> tuple[Scor
         key=str(metadata.get("key") or "C"),
         timeSignature=str(metadata.get("timeSignature") or "4/4"),
         tempo=int(metadata.get("tempo", 90) or 90),
-        engineMode=ocr_mode if ocr_mode in ("jpeditor", "orpheus", "legacy", "scoreforge") else status.mode,
+        engineMode=actual_engine_mode,
         engineNote=f"{status.version}｜{engine_label}｜{len(pages)} 頁",
         sourceName=filename,
         measures=all_measures,
