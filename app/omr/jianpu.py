@@ -795,6 +795,40 @@ def _clean_lyric(text: str) -> str:
     return " ".join(keep)
 
 
+def _split_ink_rows(img: Image.Image) -> list[Image.Image]:
+    """依水平墨投影把影像切成文字子列（多段歌詞逐段辨識用）。
+
+    空列間距 ≥3px 且子列高 ≥8px 者成段；無墨或僅一段時回傳原圖。
+    """
+    arr = np.asarray(img.convert("L")) < 180
+    if not arr.any():
+        return [img]
+    # 以列墨數谷底切分：殘餘傾斜使多段歌詞列在投影上重疊，
+    # 無全空列；谷底（墨數 < 寬度 0.5%）仍可分段。
+    counts = arr.sum(axis=1)
+    valley = counts <= max(3, int(img.width * 0.01))
+    spans: list[tuple[int, int]] = []
+    start = None
+    gap = 0
+    for y, is_valley in enumerate(valley):
+        if not is_valley:
+            if start is None:
+                start = y
+            gap = 0
+        elif start is not None:
+            gap += 1
+            if gap >= 2:
+                spans.append((start, y - gap + 1))
+                start = None
+                gap = 0
+    if start is not None:
+        spans.append((start, len(valley)))
+    spans = [(a, b) for a, b in spans if b - a >= 8]
+    if len(spans) <= 1:
+        return [img]
+    return [img.crop((0, max(0, a - 2), img.width, min(img.height, b + 2))) for a, b in spans]
+
+
 def _lyric_ocr(
     status: EngineStatus,
     img: Image.Image,
@@ -817,6 +851,9 @@ def _lyric_ocr(
     core = img.crop(
         (0, max(0, band.top - pad), page_w, min(img.height, band.bottom + pad))
     )
+    # 歌詞主路徑為 _attach_rapidocr_lyrics 的逐區逐段 RapidOCR
+    # （在本函式之後覆蓋歌詞列）；此處維持 Tesseract 雙變體作為
+    # RapidOCR 不可用時的備援，避免逐列重複 OCR 拖慢整頁。
     variants = (_crop_band(img, band, page_w), core)
     # 兩種前處理互相獨立，平行執行後依原順序取捨（同分保留先者，
     # 與串行版結果相同）。
@@ -2470,7 +2507,7 @@ def analyze_page(
     # 避免譜線擦除切碎數字筆畫（遮罩墨的數字元件常只剩半截）。
     masked_lines = _analyze_with_ink(masked_ink, img, status, work_dir / "masked", page_no, ocr_ink=ink, tab_ranges=tab_ranges, tab_bar_cols=tab_bar_cols, tab_bar_strong=tab_bar_strong, tab_systems=tab_systems)
     if np.array_equal(masked_ink, ink):
-        return masked_lines
+        return _attach_rapidocr_lyrics(masked_lines, img)
     masked_rows = np.nonzero((masked_ink != ink).any(axis=1))[0]
     # 雙路徑短路：遮罩路已覆蓋的位置，原始路跳過 OCR（見
     # _raw_band_covered）；未覆蓋處原始路照常全跑，合併邏輯不變。
@@ -2487,7 +2524,100 @@ def analyze_page(
         set(int(y) for y in masked_rows),
     )
     raw_lines = _analyze_with_ink(ink, img, status, work_dir / "raw", page_no, cover=cover, tab_ranges=tab_ranges, tab_bar_cols=tab_bar_cols, tab_bar_strong=tab_bar_strong, tab_systems=tab_systems)
-    return _merge_line_sets(masked_lines, raw_lines, masked_rows)
+    merged = _merge_line_sets(masked_lines, raw_lines, masked_rows)
+    return _attach_rapidocr_lyrics(merged, img)
+
+
+def _attach_rapidocr_lyrics(lines: list[OcrLine], img: Image.Image) -> list[OcrLine]:
+    """RapidOCR 全頁歌詞擷取：CJK 文字項依位置指派至音符列下方。
+
+    歌詞列在列偵測中多為衛星列，逐列 OCR 易漏；全頁 RapidOCR
+    （評估實測字元相似度 0.80–0.88）偵測完整。指派規則：文字項
+    中心落在某音符列下緣與次一音符列上緣之間者，歸該音符列的
+    歌詞；同列多項依 x 排序串接（多段歌詞以空白分隔保留段落）。
+    既有歌詞列（Tesseract 路徑）漢字較多時保留既有者。
+    RapidOCR 不可用時原樣回傳（Tesseract 備援）。
+    """
+    try:
+        from . import rapidocr_text
+
+        if not rapidocr_text.detect_rapidocr().available:
+            return lines
+    except Exception:
+        return lines
+    note_lines = [
+        l for l in lines if len(re.findall(r"[0-7]", l.text or "")) >= 3
+    ]
+    if not note_lines:
+        return lines
+    note_lines.sort(key=lambda l: l.top)
+    # 每個音符列的歌詞區：(列下緣, 次列上緣)。逐區裁切→墨列
+    # 子列切分→逐段 RapidOCR：全頁偵測框會把多段歌詞同欄字
+    # 併框讀成三重字，逐段辨識才正確（《月亮》實測）。
+    out = list(lines)
+    replaced_tops: set[int] = set()
+    for i, nl in enumerate(note_lines):
+        lo = int(nl.top + nl.height)
+        hi = int(note_lines[i + 1].top) if i + 1 < len(note_lines) else img.height
+        if hi - lo < 16:
+            continue
+        zone_img = img.crop((0, lo, img.width, hi))
+        row_texts: list[str] = []
+        confs: list[float] = []
+
+        def _ocr_sub(sub: Image.Image) -> list:
+            if sub.width > 1400:
+                sub = sub.resize(
+                    (1400, max(8, int(sub.height * 1400 / sub.width))), Image.LANCZOS
+                )
+            return rapidocr_text.ocr_items(sub) or []
+
+        # 先整區 OCR 一次（速度）；偵測到多段併框（三重字）才
+        # 退回逐子列 OCR（《月亮》三段歌詞）。
+        zone_items = _ocr_sub(zone_img)
+        tripled = any(re.search(r"(.)\1\1", it.text) for it in zone_items)
+        if tripled:
+            row_items = [_ocr_sub(sub) for sub in _split_ink_rows(zone_img)]
+        else:
+            # 依 cy 聚類分列
+            zone_items.sort(key=lambda it: it.cy)
+            rows: list[list] = []
+            for it in zone_items:
+                if rows:
+                    mean_cy = sum(x.cy for x in rows[-1]) / len(rows[-1])
+                    med_h = sorted(x.y1 - x.y0 for x in rows[-1])[len(rows[-1]) // 2]
+                    if it.cy - mean_cy <= max(10.0, med_h * 0.55):
+                        rows[-1].append(it)
+                        continue
+                rows.append([it])
+            row_items = rows
+        for items in row_items:
+            if not items:
+                continue
+            items.sort(key=lambda it: it.cx)
+            row_text = "".join(it.text for it in items)
+            # 歌詞子列過濾：TAB 譜行/和弦列會產出拉丁與問號雜訊列，
+            # 僅保留漢字為主（漢字≥2 且佔比≥0.5）的子列。
+            cjk_n = len(CJK.findall(row_text))
+            total_n = len(re.sub(r"\s", "", row_text))
+            if cjk_n < 2 or (total_n and cjk_n / total_n < 0.5):
+                continue
+            row_texts.append(row_text)
+            confs.extend(it.conf for it in items)
+        text = _clean_lyric(" ".join(row_texts))
+        if len(CJK.findall(text)) < 3 or not confs:
+            continue
+        # 移除區內既有歌詞列（逐列路徑的片段），以逐段結果取代
+        for l in out:
+            if lo - 4 <= l.top < hi and len(CJK.findall(l.text or "")) >= 1:
+                replaced_tops.add(l.top)
+        conf = sum(confs) / len(confs) * 100.0
+        band = Band(top=lo + 2, bottom=lo + 2 + max(16, nl.height // 2))
+        out.append(_line(text, conf, band))
+    if replaced_tops:
+        out = [l for l in out if l.top not in replaced_tops or l.top < 0]
+    out.sort(key=lambda l: l.top)
+    return out
 
 
 def _merge_line_sets(

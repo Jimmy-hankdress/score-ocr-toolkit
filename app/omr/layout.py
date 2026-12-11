@@ -444,12 +444,14 @@ def _segment_measures_dp(
         if strong_bounded and i - j <= 2 and b < target * 0.55 and b <= target:
             dev_cost = cost - 0.6 * abs((i - j) - typical_tokens) / typical_tokens
             cost = dev_cost * 0.25 + 0.6 * abs((i - j) - typical_tokens) / typical_tokens
-        elif strong_bounded and i - j >= 3 and 1.0 <= b < target * 0.55:
+        elif strong_bounded and i - j >= 3 and 1.0 <= b < target * 0.45:
             # 強小節線界定的多 token 短段：減時線過檢使拍數被低估
             # （《月亮》m6「3_ 5__ 0_ 5__」估計 1.5 拍），欠拍成本
             # 打折，否則 DP 跨強小節線合併兩真小節（m6+m7 合併段
             # 估計拍數恰貼近拍號，覆蓋率因此損失）。弱小節線（TAB
-            # 符桿欄）不適用，避免碎片化。
+            # 符桿欄）不適用，避免碎片化。門檻 0.45×拍號：半小節
+            # （2.0 拍）多為滿小節內假小節線切出的半段，拍數證據
+            # 應勝出合併（迴歸測試 test_dp_ignores_spurious_bar）。
             dev_cost = cost - 0.6 * abs((i - j) - typical_tokens) / typical_tokens
             cost = dev_cost * 0.3 + 0.6 * abs((i - j) - typical_tokens) / typical_tokens
         elif bar_bounded and i - j <= 3 and 1.0 <= b < target * 0.55:
@@ -627,6 +629,13 @@ def _segment_measures_dp(
                     # 不給強獎勵——減時線漏檢的真長小節（IMG_5699
                     # m15 合併估計 5.75 拍）內假小節線不得切碎它；
                     # 且合併 token 數須達典型值 1.5 倍（合併小節特徵）。
+                    # 守衛二：兩側每 token 平均拍數須有一側 <0.4
+                    # （減時線過檢使拍數被低估的特徵）；兩側皆為
+                    # 正常八分音符密度（0.5/token）時，合併段拍
+                    # 數證據可信，滿小節內假小節線不得切碎
+                    # （迴歸測試 test_dp_ignores_spurious_bar 實例）。
+                    _l_density = left_beats / max(1, left_tokens)
+                    _r_density = seg_beats / max(1, i - j)
                     substantive_both = (
                         left_tokens >= 3
                         and left_beats >= 1.0
@@ -634,6 +643,7 @@ def _segment_measures_dp(
                         and left_beats + seg_beats <= target * 1.3
                         and typical_tokens > 0
                         and (left_tokens + (i - j)) > typical_tokens * 1.5
+                        and min(_l_density, _r_density) < 0.4
                     )
                     boundary = (
                         -4.0

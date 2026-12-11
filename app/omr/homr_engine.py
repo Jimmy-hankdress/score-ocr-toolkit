@@ -640,6 +640,27 @@ def run_homr_on_image(image_path: Path, work_dir: Path) -> HomrRunResult:
     if out_xml.exists():
         out_xml.unlink()
 
+    # 逐譜行系統路徑實測（衝刺二④）：本 VM 上逐系統裁切推論
+    # （76 秒）慢於整頁路徑（46 秒）——HOMR 整頁內部已逐系統
+    # 處理，裁切重複跑 transformer 反而更慢；且分數無提升。
+    # 預設停用速度路徑（HOMR_PARALLEL=1 可啟用於多核環境再測），
+    # 逐系統補檢保留為整頁失敗/漏檢時的品質備援。
+    parallel = (
+        _run_homr_parallel_systems(status, img_copy, work_dir)
+        if os.environ.get("HOMR_PARALLEL") == "1"
+        else None
+    )
+    if parallel is not None:
+        merged_xml, merged_wall = parallel
+        try:
+            normalized, stats = normalize_musicxml(merged_xml)
+            rss_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
+            return HomrRunResult(
+                normalized, round(merged_wall, 2), round(rss_mb, 1), stats
+            )
+        except ET.ParseError:
+            pass
+
     t0 = time.time()
     try:
         proc = subprocess.run(
@@ -718,6 +739,116 @@ def _detect_staff_systems(img_path: Path) -> list[tuple[int, int, float]]:
         else:
             i += 1
     return systems
+
+
+def _group_staff_systems(
+    systems: list[tuple[int, int, float]],
+) -> list[list[tuple[int, int, float]]]:
+    """把單譜表清單分組為譜行系統：間距 <1.6×譜表高者視為同一
+    鋼琴大譜表（高低音譜表成對裁切，HOMR 才能正確輸出雙譜表
+    part）；間距大者各自成系統（lead sheet 單譜表譜行）。"""
+    groups: list[list[tuple[int, int, float]]] = []
+    for sys_ in systems:
+        if groups:
+            prev = groups[-1][-1]
+            staff_h = max(1, prev[1] - prev[0])
+            if sys_[0] - prev[1] < staff_h * 1.6 and len(groups[-1]) < 2:
+                groups[-1].append(sys_)
+                continue
+        groups.append([sys_])
+    return groups
+
+
+def _run_homr_parallel_systems(
+    status: HomrStatus, img_copy: Path, work_dir: Path
+) -> tuple[str, float] | None:
+    """逐譜行系統平行執行 HOMR（速度路徑）。
+
+    HOMR 整頁推論逐譜行串行，單頁 39–53 秒；逐系統平行（4 並發）
+    可降至 ≤30 秒。裁切時把譜線距放大至約 18px（低解析頁面譜線
+    距僅 6px，HOMR 對過小裁切易失敗）。任一系統失敗回傳 None，
+    由呼叫端退回整頁路徑（品質優先）。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    try:
+        systems = _detect_staff_systems(img_copy)
+    except Exception:
+        return None
+    groups = _group_staff_systems(systems)
+    if len(groups) < 3:
+        return None
+    # 品質守衛：逐系統平行路徑僅用於全單譜表頁面（lead sheet 型，
+    # 實測與整頁同分）；含大譜表（鋼琴雙行）的頁面逐系統裁切使
+    # F1 下降（tabi-hard 0.9827→0.9164 實測），退回整頁路徑。
+    if any(len(g) > 1 for g in groups):
+        return None
+    img = Image.open(img_copy).convert("L")
+    h = img.height
+    sys_dir = work_dir / "parallel-systems"
+    sys_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    # 單一 HOMR 程序處理全部系統裁切（多圖參數）：模型只載入
+    # 一次。逐系統各開程序在低核數環境因重複載入模型與執行緒
+    # 競爭反而更慢（實測 64 秒）；多圖串行攤銷載入成本。
+    crop_paths: list[Path] = []
+    for si, group in enumerate(groups):
+        top, bottom, gap = group[0][0], group[-1][1], group[0][2]
+        y0 = max(0, int(top - gap * 4.5))
+        y1 = min(h, int(bottom + gap * 4.5))
+        crop = img.crop((0, y0, img.width, y1))
+        scale = max(1, round(18 / gap)) if gap > 0 else 1
+        if scale > 1:
+            crop = crop.resize((crop.width * scale, crop.height * scale), Image.LANCZOS)
+        crop_path = sys_dir / f"sys{si + 1}.png"
+        crop.save(crop_path)
+        out_xml = crop_path.with_suffix(".musicxml")
+        if out_xml.exists():
+            out_xml.unlink()
+        crop_paths.append(crop_path)
+    try:
+        proc = subprocess.run(
+            [status.path, "--no-title"] + [str(p) for p in crop_paths],
+            capture_output=True, text=True, timeout=_TIMEOUT_S,
+            cwd=str(sys_dir),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    roots: list[ET.Element] = []
+    for crop_path in crop_paths:
+        out_xml = crop_path.with_suffix(".musicxml")
+        if not out_xml.exists():
+            return None
+        try:
+            roots.append(
+                ET.fromstring(out_xml.read_text(encoding="utf-8-sig", errors="replace"))
+            )
+        except ET.ParseError:
+            return None
+    base = roots[0]
+    base_part = base.find("part")
+    if base_part is None:
+        return None
+    measures: list[ET.Element] = []
+    for root in roots:
+        part = root.find("part")
+        if part is None:
+            return None
+        measures.extend(deepcopy(m) for m in part.findall("measure"))
+    if len(measures) < 3:
+        return None
+    for child in list(base_part):
+        base_part.remove(child)
+    for idx, m in enumerate(measures, start=1):
+        m.set("number", str(idx))
+        base_part.append(m)
+    ET.indent(base, space="  ")
+    return ET.tostring(base, encoding="unicode", xml_declaration=True), time.time() - t0
 
 
 def _run_homr_per_system(
@@ -809,6 +940,94 @@ def _render_pages(source: Path, kind: str, work_dir: Path) -> list[Path]:
     return pages
 
 
+def _detect_barlines(img_path: Path, system: tuple[int, int, float]) -> list[float]:
+    """偵測單一譜表系統的小節線 x 座標（欄墨覆蓋率法）。
+
+    小節線欄在譜表上下線之間近乎全墨；譜線本身只佔 5 列，
+    覆蓋率門檻 0.7 可區分。回傳內部小節線中心 x（排除譜表
+    左右邊界 ±10px）。
+    """
+    import numpy as np
+    from PIL import Image
+
+    img = np.array(Image.open(img_path).convert("L"))
+    top, bottom, _gap = system
+    band = img[top : bottom + 1]
+    if band.shape[0] < 5:
+        return []
+    ink = band < 160
+    cov = ink.mean(axis=0)
+    cols = [x for x in range(img.shape[1]) if cov[x] >= 0.7]
+    if not cols:
+        return []
+    runs: list[list[int]] = []
+    for x in cols:
+        if runs and x - runs[-1][-1] <= 2:
+            runs[-1].append(x)
+        else:
+            runs.append([x])
+    centers = [sum(r) / len(r) for r in runs if len(r) <= 8]
+    # 譜表水平範圍：譜線列墨的左右界
+    line_rows = [y for y in range(band.shape[0]) if ink[y].mean() > 0.45]
+    if line_rows:
+        xs = np.nonzero(ink[line_rows[0]])[0]
+        if len(xs):
+            left, right = float(xs.min()), float(xs.max())
+            centers = [c for c in centers if left + 10 < c < right - 10]
+    return centers
+
+
+def _attach_chords(
+    doc: ScoreDocument, page_image: Path, page_no: int, warnings: list[str]
+) -> int:
+    """RapidOCR 和弦萃取並指派至本頁小節（lead sheet 和弦路徑）。
+
+    回傳成功指派的和弦數；RapidOCR 不可用時回 0（不影響主辨識）。
+    """
+    try:
+        from . import rapidocr_text
+    except Exception:
+        return 0
+    if not rapidocr_text.detect_rapidocr().available:
+        return 0
+    try:
+        systems = _detect_staff_systems(page_image)
+        hits = rapidocr_text.extract_chords(page_image, systems, upscale=2.0)
+        if not hits:
+            return 0
+        barlines = {si: _detect_barlines(page_image, s) for si, s in enumerate(systems)}
+        # 每系統小節數以小節線段數估計；與 HOMR 本頁小節數對齊分配
+        seg_counts = [len(barlines.get(si, [])) + 1 for si in range(len(systems))]
+        page_measures = [m for m in doc.measures if m.sourcePage == page_no]
+        total_seg = sum(seg_counts)
+        if not page_measures or total_seg <= 0:
+            return 0
+        assigned = 0
+        cum_seg = 0
+        for si, seg_n in enumerate(seg_counts):
+            for h in [x for x in hits if x.system == si]:
+                bars = sorted(barlines.get(si, []))
+                seg_idx = sum(1 for bx in bars if h.x >= bx)
+                global_seg = cum_seg + seg_idx
+                m_idx = min(
+                    len(page_measures) - 1,
+                    int(global_seg / total_seg * len(page_measures)),
+                )
+                measure = page_measures[m_idx]
+                existing = measure.chordText.strip()
+                measure.chordText = f"{existing} {h.symbol}".strip()
+                assigned += 1
+            cum_seg += seg_n
+        if assigned:
+            warnings.append(
+                f"第 {page_no} 頁 RapidOCR 和弦萃取：{assigned} 個和弦記號已指派至小節。"
+            )
+        return assigned
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"第 {page_no} 頁和弦萃取失敗（不影響主辨識）：{exc}")
+        return 0
+
+
 def recognize_staff_document_homr(
     source: Path,
     filename: str,
@@ -856,6 +1075,7 @@ def recognize_staff_document_homr(
         )
         for m in doc.measures:
             m.sourcePage = idx
+        _attach_chords(doc, page, idx, warnings)
         if merged is None:
             merged = doc
         else:

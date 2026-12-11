@@ -71,3 +71,5 @@ Desktop.ini
 
 # Type checking
 *.pyi
+# RapidOCR ONNX models (local only, ~16MB, not pushed)
+runtime/rapidocr/*.onnx
