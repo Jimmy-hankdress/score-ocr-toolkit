@@ -312,9 +312,10 @@ def parse_staff_image_hybrid(debug, index, staff, image, regions, config,
     if not staff.is_grandstaff:
         homr_symbols = [r for r in homr_symbols if is_upper_or_has_no_position(r.position)]
     result = homr_symbols
+    homr_dicts = [sym_to_dict(s) for s in homr_symbols]
+    agree = None
     if head is not None and geo_staff is not None:
         try:
-            homr_dicts = [sym_to_dict(s) for s in homr_symbols]
             agree = sh.staff_geo_agreement(homr_dicts, geo_staff)
             if agree < SKIP_AGREEMENT:
                 head_dicts = head.decode(context.astype(np.float32))
@@ -335,7 +336,8 @@ def parse_staff_image_hybrid(debug, index, staff, image, regions, config,
         center = _get_symbol_center(symbol)
         if center is not None:
             symbol.image_coordinates = page_to_input_image(staff_to_page(center))
-    return result
+    record = {"homr": homr_dicts, "geo": geo_staff, "agree": agree}
+    return result, record
 
 
 def parse_staffs_hybrid(debug, staffs, image, config, model, head,
@@ -354,6 +356,7 @@ def parse_staffs_hybrid(debug, staffs, image, config, model, head,
     layout = next(_layout(row) for row in staffs if len(row.staffs) == number_of_voices)
     i = 0
     results: dict[tuple[int, int], list[EncodedSymbol]] = {}
+    records: dict[tuple[int, int], dict] = {}
     regions = StaffRegions(staffs)
     for voice in range(number_of_voices):
         for staff_index, row in enumerate(staffs):
@@ -363,7 +366,7 @@ def parse_staffs_hybrid(debug, staffs, image, config, model, head,
                 i += 1
                 continue
             staff = row.staffs[parts[staff_index].index(voice)]
-            result_staff = parse_staff_image_hybrid(
+            result_staff, record = parse_staff_image_hybrid(
                 debug, i, staff, image, regions, config, model, head,
                 geo_by_id.get(id(staff)), id(staff) == last_staff_id,
                 page_to_input_image,
@@ -372,6 +375,29 @@ def parse_staffs_hybrid(debug, staffs, image, config, model, head,
             if len(result_staff) == 0:
                 continue
             results[(staff_index, voice)] = result_staff
+            records[(staff_index, voice)] = record
+    # D014 post-pass: geo-led reconstruction for near-empty failing staffs
+    # (HOMR ~empty, head unreliable, geometry holds the notes). Page fifths
+    # comes from the most reliable (highest-agreement) staff: near-empty
+    # fragments misread the key signature (Ellie p2: 0/1 sharps vs the
+    # true 2 sharps on the healthy staff).
+    if records:
+        pfifths = sh.page_fifths([(sh.fifths_of(r["homr"]), r["agree"])
+                                  for r in records.values()])
+        for key, record in records.items():
+            homr_dicts = record["homr"]
+            geo = record["geo"]
+            agree = record["agree"]
+            if agree is None or geo is None or "error" in (geo or {}):
+                continue
+            if len(sh.onset_notes(homr_dicts)) > 3 or agree >= 0.5:
+                continue
+            if len(geo.get("notes", [])) < 4:
+                continue
+            h_head, _ = sh.split_measures(homr_dicts)
+            rebuilt = h_head + sh.geo_reconstruct(geo, pfifths)
+            results[key] = [dict_to_sym(d) for d in rebuilt]
+            eprint(f"staff {key}: geo reconstruction (agree={agree:.3f}, fifths={pfifths})")
     voices = []
     for voice in range(number_of_voices):
         result_for_voice = []
@@ -404,6 +430,18 @@ def process_image(image_path: str, head: HeadDecoder | None) -> str:
         image_path, cfg
     )
     multi_staffs = repair_systems(debug, multi_staffs)
+    # D014: reading order for split system fragments (e.g. Ellie p2's top
+    # system was detected as the right Coda fragment before the left
+    # m46-47 fragment, so the scorer saw m48/m49 before m46/m47).
+    descriptors = []
+    for row in multi_staffs:
+        ys = [(st.min_y, st.max_y) for st in row.staffs]
+        xs = [st.min_x for st in row.staffs]
+        descriptors.append((min(y[0] for y in ys), max(y[1] for y in ys), min(xs)))
+    order = sh.sort_row_order(descriptors)
+    if order != list(range(len(multi_staffs))):
+        multi_staffs = [multi_staffs[i] for i in order]
+        eprint(f"staff rows reordered for reading order: {order}")
     geo_by_id = {}
     flat = [st for row in multi_staffs for st in row.staffs]
     for st in flat:

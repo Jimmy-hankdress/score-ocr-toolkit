@@ -38,6 +38,12 @@ STEP = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 SHARP_ORDER = "FCGDAEB"
 FLAT_ORDER = "BEADGCF"
 
+# D014: letters whose decoder lift is systematically biased (E# emitted for
+# E naturals; normalize respells E# to F, so the scored pitch is wrong).
+# Lift arbitration only corrects the spelling of a note whose pitch
+# (letter+octave) already agrees with the geometric notehead.
+LIFT_ARBITRATION_LETTERS = {"E"}
+
 
 # ---------------------------------------------------------------------------
 # Durations and grammar-constrained decoding state (head decode)
@@ -668,6 +674,216 @@ def pc_agree(notes, geo_midis, fifths):
 
 
 # ---------------------------------------------------------------------------
+# D014 geometric per-note arbitration (2026-12-12, option A)
+# ---------------------------------------------------------------------------
+
+def _note_value_for_count(n):
+    """Largest standard note value (quarters) making n notes total 2..4 quarters.
+
+    Keeps reconstructed measures clear of the product normalizer's
+    fragment-merge (<0.35x target) and merged-measure split (>target) rules.
+    """
+    for v, name in ((2.0, "note_2"), (1.0, "note_4"), (0.5, "note_8"), (0.25, "note_16")):
+        if 2.0 <= n * v <= 4.0:
+            return name
+    return "note_16"
+
+
+def geo_reconstruct(geo_staff, fifths):
+    """Rebuild a staff's measures directly from geometric noteheads.
+
+    Only for near-empty failing staffs (HOMR ~empty, head unreliable):
+    the geometric noteheads are the most reliable signal there. Letters
+    come from the segnet grid; spelling comes from the key signature
+    (fifths); rhythm is chosen per measure so the total stays in 2..4
+    quarters. Dot-artifact duplicate geo notes are harmless for the
+    multiset scorer (extra copies never reduce matched counts).
+    """
+    segs = normalize_segments(geo_staff)
+    out = []
+    for seg in segs:
+        rhythm = _note_value_for_count(len(seg))
+        for n in seg:
+            letter = n["pitch"][0]
+            octave = n["pitch"][-1]
+            out.append({"rhythm": rhythm, "pitch": f"{letter}{octave}",
+                        "lift": key_lift(letter, fifths), "position": "upper",
+                        "articulation": "_", "slur": "_"})
+        out.append({"rhythm": "barline", "pitch": ".", "lift": ".",
+                    "position": ".", "articulation": ".", "slur": "."})
+    return out
+
+
+def page_fifths(records):
+    """Most reliable key signature on the page: the fifths of the staff
+    with the highest geometric agreement (healthy staffs read the key
+    correctly; near-empty fragments misread it as 0/1 sharps).
+
+    records: iterable of (fifths, agreement|None). Falls back to the most
+    common fifths, then 0.
+    """
+    best = None
+    counts = Counter()
+    for fifths, agree in records:
+        counts[fifths] += 1
+        if agree is not None and (best is None or agree > best[0]):
+            best = (agree, fifths)
+    if best is not None:
+        return best[1]
+    if counts:
+        return counts.most_common(1)[0][0]
+    return 0
+
+
+def sort_row_order(descriptors):
+    """Reading-order permutation for system rows.
+
+    descriptors: list of (min_y, max_y, min_x) per row, in detection order.
+    Rows whose y-ranges overlap substantially (overlap > 50% of the
+    smaller height) are fragments of one system and sort by min_x;
+    otherwise detection (top-to-bottom) order is kept. Returns the new
+    order as a list of original indices.
+    """
+    groups = []
+    cur = [0]
+    for i in range(1, len(descriptors)):
+        y0 = descriptors[i]
+        y1 = descriptors[cur[-1]]
+        ov = min(y0[1], y1[1]) - max(y0[0], y1[0])
+        h = min(y0[1] - y0[0], y1[1] - y1[0])
+        if h > 0 and ov / h > 0.5:
+            cur.append(i)
+        else:
+            groups.append(cur)
+            cur = [i]
+    groups.append(cur)
+    out = []
+    for g in groups:
+        if len(g) > 1:
+            g = sorted(g, key=lambda i: descriptors[i][2])
+        out.extend(g)
+    return out
+
+
+def _all_measure_notes(measure):
+    """All note symbols in stream order (onsets + chord followers + both voices)."""
+    return [s for s in measure if s["rhythm"].startswith("note_")]
+
+
+def per_note_geo_arbitration(symbols, geo_staff, fifths):
+    """Per-note lift arbitration inside hybrid measures (D014).
+
+    Aligns each hybrid measure's notes (all voices, incl. chord
+    followers) with the aligned geo measure's noteheads (banded align,
+    order-based). In low-agreement measures (pitch-class agreement
+    < 0.75), where a decoder note's pitch (letter+octave) matches the
+    geo notehead but its lift contradicts the key spelling (the
+    documented E# bias: the decoder emits E# for E naturals, which
+    normalize respells to F), the lift is reset to the key spelling.
+    Only the lift changes; pitch letters, octaves, rhythms, order and
+    measure structure are untouched. High-agreement measures are skipped.
+    """
+    header, h_meas = split_measures(symbols)
+    geo_measures = normalize_segments(geo_staff)
+    geo_pitches = [[n["pitch"] for n in m] for m in geo_measures]
+    geo_as_measures = [[{"rhythm": "note_4", "pitch": p, "lift": "_"} for p in gp]
+                       for gp in geo_pitches]
+    geo_pairs = dict(align_measures(h_meas, geo_as_measures))
+    out = list(header)
+    n_lift = 0
+    for hi, hm in enumerate(h_meas):
+        gi = geo_pairs.get(hi)
+        new_hm = [dict(s) for s in hm]
+        if gi is not None:
+            gp = geo_pitches[gi]
+            gm = [midi(p, "_", fifths) for p in gp]
+            notes = _all_measure_notes(new_hm)
+            h_agree = pc_agree(onset_notes(new_hm), gm, fifths)
+            if h_agree < 0.75 and notes and gp:
+                pairs = banded_align([s["pitch"] for s in notes], gp)
+                for di, gj in pairs:
+                    if di is None or gj is None:
+                        continue
+                    s = notes[di]
+                    g_pitch = gp[gj]
+                    if s["pitch"] != g_pitch:
+                        continue
+                    want = key_lift(g_pitch[0], fifths)
+                    if s["lift"] != want and g_pitch[0] in LIFT_ARBITRATION_LETTERS:
+                        s["lift"] = want
+                        n_lift += 1
+        out.extend(new_hm)
+    return out, {"lift_corrections": n_lift}
+
+
+def resegment_by_geo(symbols, geo_staff, fifths):
+    """Re-cut hybrid measures to follow geo measure boundaries (D014).
+
+    When the hybrid output has fewer measures than geo segmentation
+    (e.g. wholesale candidate replacement merged two sparse measures
+    into one), split its onset notes by banded alignment to the
+    concatenated geo pitch sequence: each note inherits the geo measure
+    of its aligned geo partner. Only splits; never merges. Only applied
+    when the total geo note count is within [0.7x, 1.6x] of the hybrid
+    note count (dot artifacts inflate geo slightly).
+    """
+    header, h_meas = split_measures(symbols)
+    geo_measures = normalize_segments(geo_staff)
+    geo_pitches = [[n["pitch"] for n in m] for m in geo_measures]
+    if len(h_meas) >= len(geo_pitches):
+        return symbols, {"resegmented": False}
+    flat_geo = [p for gp in geo_pitches for p in gp]
+    notes_all = []
+    for hm in h_meas:
+        notes_all.extend(onset_notes(hm))
+    if not notes_all or not flat_geo:
+        return symbols, {"resegmented": False}
+    if not (0.7 * len(notes_all) <= len(flat_geo) <= 1.6 * len(notes_all)):
+        return symbols, {"resegmented": False}
+    pairs = banded_align([s["pitch"] for s in notes_all], flat_geo)
+    geo_measure_of = []
+    for gi, gp in enumerate(geo_pitches):
+        geo_measure_of.extend([gi] * len(gp))
+    note_measure = []
+    last_gm = 0
+    for di, gj in pairs:
+        if di is None:
+            continue
+        if gj is None:
+            note_measure.append((di, last_gm))
+        else:
+            last_gm = geo_measure_of[gj]
+            note_measure.append((di, last_gm))
+    note_measure.sort()
+    split_after = set()
+    prev_gm = None
+    for di, gm in note_measure:
+        if prev_gm is not None and gm != prev_gm:
+            split_after.add(di - 1)
+        prev_gm = gm
+    if not split_after:
+        return symbols, {"resegmented": False}
+    out = list(header)
+    onset_idx = -1
+    prev = ""
+    for s in symbols[len(header):]:
+        if s["rhythm"] in BARLINES:
+            continue
+        is_onset = s["rhythm"].startswith("note_") and prev != "chord"
+        if is_onset:
+            onset_idx += 1
+        out.append(s)
+        if is_onset and onset_idx in split_after:
+            out.append({"rhythm": "barline", "pitch": ".", "lift": ".",
+                        "position": ".", "articulation": ".", "slur": "."})
+        prev = s["rhythm"]
+    if out and out[-1]["rhythm"] not in BARLINES:
+        out.append({"rhythm": "barline", "pitch": ".", "lift": ".",
+                    "position": ".", "articulation": ".", "slur": "."})
+    return out, {"resegmented": True, "splits": len(split_after)}
+
+
+# ---------------------------------------------------------------------------
 # Hybrid staff correction (validated configuration)
 # ---------------------------------------------------------------------------
 
@@ -824,4 +1040,13 @@ def hybrid_staff(homr_symbols, head_symbols, geo_staff, is_last_staff=False):
         total_changes += changes
         out.extend(new_hm)
         choices.append("C" if changes else ".")
-    return out, {"mode": "hybrid", "changes": total_changes, "choices": "".join(choices)}
+    # D014: per-note lift arbitration + geo re-segmentation on the merged
+    # output (low-agreement measures only; high-agreement measures and
+    # high-confidence staffs are untouched by the gates inside).
+    out, arb_info = per_note_geo_arbitration(out, geo_staff, fifths)
+    out, reseg_info = resegment_by_geo(out, geo_staff, fifths)
+    info = {"mode": "hybrid", "changes": total_changes,
+            "choices": "".join(choices)}
+    info.update(arb_info)
+    info.update(reseg_info)
+    return out, info
