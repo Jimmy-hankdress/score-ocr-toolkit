@@ -73,3 +73,6 @@ Desktop.ini
 *.pyi
 # RapidOCR ONNX models (local only, ~16MB, not pushed)
 runtime/rapidocr/*.onnx
+
+# Sparse-head ONNX models (local only, ~71MB, not pushed; D012)
+runtime/homr-sparse/*.onnx

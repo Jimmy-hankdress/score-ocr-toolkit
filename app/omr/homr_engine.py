@@ -51,6 +51,7 @@ class HomrStatus:
     path: str = ""
     version: str = ""
     note: str = ""
+    sparse_head: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +60,7 @@ class HomrStatus:
             "path": self.path,
             "version": self.version,
             "checkpoint": HOMR_CHECKPOINT,
+            "sparse_head": self.sparse_head,
             "note": self.note,
             "license": "AGPL-3.0 (code and model weights, per homr LICENSE_FAQ)",
         }
@@ -68,15 +70,52 @@ def _exe(name: str) -> str:
     return f"{name}.exe" if sys.platform.startswith("win") else name
 
 
-def find_homr() -> Path | None:
+def _homr_argv(exe: str | Path, *args: str) -> list[str]:
+    """HOMR 子程序命令列；.py 包裝器以目前直譯器執行（跨平台安全）。"""
+    exe_str = str(exe)
+    if exe_str.endswith(".py"):
+        return [sys.executable, exe_str, *args]
+    return [exe_str, *args]
+
+
+def find_sparse_wrapper() -> Path | None:
+    """D012 稀疏系統解碼頭包裝器（runtime/homr-sparse/）。
+
+    僅在包裝器與兩個 ONNX 模型（本機檔案，不入 git）齊備時才啟用；
+    缺任一檔案即回退一般 HOMR，絕不假裝稀疏頭可用。
+    """
+    sparse_dir = PATHS.runtime / "homr-sparse"
+    wrapper = sparse_dir / "homr_sparse_wrapper.py"
+    if not wrapper.exists():
+        return None
+    if not (sparse_dir / "head_memkv.onnx").exists():
+        return None
+    if not (sparse_dir / "head_step.onnx").exists():
+        return None
+    return wrapper
+
+
+def _homr_candidates() -> list[Path]:
+    """HOMR 候選依優先序：HOMR_CMD → 稀疏包裝器 → 隨包 → PATH。"""
+    candidates: list[Path] = []
     env = os.environ.get("HOMR_CMD")
     if env and Path(env).exists():
-        return Path(env)
+        candidates.append(Path(env))
+    sparse = find_sparse_wrapper()
+    if sparse is not None:
+        candidates.append(sparse)
     bundled = PATHS.runtime / "homr" / _exe("homr")
     if bundled.exists():
-        return bundled
+        candidates.append(bundled)
     found = shutil.which("homr")
-    return Path(found) if found else None
+    if found:
+        candidates.append(Path(found))
+    return candidates
+
+
+def find_homr() -> Path | None:
+    candidates = _homr_candidates()
+    return candidates[0] if candidates else None
 
 
 _status_cache: HomrStatus | None = None
@@ -87,30 +126,49 @@ def detect_homr(refresh: bool = False) -> HomrStatus:
     if _status_cache is not None and not refresh:
         return _status_cache
     status = HomrStatus()
-    exe = find_homr()
-    if exe is None:
+    candidates = _homr_candidates()
+    if not candidates:
         status.note = (
             "找不到 HOMR 引擎。五線譜圖片將降級使用自有幾何引擎（準確率較低）。"
             "安裝方式：pip install -r requirements-homr.txt，或設定環境變數 HOMR_CMD。"
         )
         _status_cache = status
         return status
-    try:
-        proc = subprocess.run(
-            [str(exe), "--help"], capture_output=True, text=True, timeout=60
+    # 逐一驗證候選：稀疏包裝器需 homr 套件可 import，驗證失敗即回退
+    # 下一候選（一般 HOMR），不因包裝器環境問題宣告整體不可用。
+    exe = None
+    failures: list[str] = []
+    for cand in candidates:
+        try:
+            proc = subprocess.run(
+                _homr_argv(cand, "--help"), capture_output=True, text=True, timeout=60
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            failures.append(f"{cand}: {exc}")
+            continue
+        if proc.returncode != 0 or "--no-title" not in (proc.stdout or ""):
+            failures.append(f"{cand}: --help 檢查未通過")
+            continue
+        exe = cand
+        break
+    if exe is None:
+        status.note = (
+            "HOMR 執行檔存在但 --help 檢查未通過（可能版本不符或模型缺失）。"
+            "五線譜圖片將降級使用自有幾何引擎（準確率較低）。"
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        status.note = f"HOMR 無法執行：{exc}"
-        _status_cache = status
-        return status
-    if proc.returncode != 0 or "--no-title" not in (proc.stdout or ""):
-        status.note = "HOMR 執行檔存在但 --help 檢查未通過（可能版本不符或模型缺失）。"
         _status_cache = status
         return status
     status.available = True
     status.path = str(exe)
     status.version = HOMR_VERSION_PIN
+    status.sparse_head = exe.name == "homr_sparse_wrapper.py"
     status.note = f"HOMR {HOMR_VERSION_PIN}（checkpoint {HOMR_CHECKPOINT}）就緒，以 --no-title 執行。"
+    if status.sparse_head:
+        status.note += (
+            "含稀疏系統解碼頭（D012：以自製合成資料訓練之解碼頭＋幾何音高仲裁，"
+            "修正稀疏 lead-sheet 音高誤讀；HOMR 編碼器/解碼器授權血統不變，"
+            "商業散布前律師評估仍為必要條件 D009）。"
+        )
     _status_cache = status
     return status
 
@@ -664,7 +722,7 @@ def run_homr_on_image(image_path: Path, work_dir: Path) -> HomrRunResult:
     t0 = time.time()
     try:
         proc = subprocess.run(
-            [status.path, "--no-title", str(img_copy)],
+            _homr_argv(status.path, "--no-title", str(img_copy)),
             capture_output=True, text=True, timeout=_TIMEOUT_S, cwd=str(work_dir),
         )
     except subprocess.TimeoutExpired as exc:
@@ -811,7 +869,7 @@ def _run_homr_parallel_systems(
         crop_paths.append(crop_path)
     try:
         proc = subprocess.run(
-            [status.path, "--no-title"] + [str(p) for p in crop_paths],
+            _homr_argv(status.path, "--no-title") + [str(p) for p in crop_paths],
             capture_output=True, text=True, timeout=_TIMEOUT_S,
             cwd=str(sys_dir),
         )
@@ -884,7 +942,7 @@ def _run_homr_per_system(
             out_xml.unlink()
         try:
             proc = subprocess.run(
-                [status.path, "--no-title", str(crop_path)],
+                _homr_argv(status.path, "--no-title", str(crop_path)),
                 capture_output=True, text=True, timeout=_TIMEOUT_S,
                 cwd=str(sys_dir),
             )

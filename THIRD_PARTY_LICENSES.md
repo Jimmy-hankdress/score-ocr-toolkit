@@ -33,6 +33,25 @@
 - 標示：產品內引擎說明顯示「Uses homr (Optical Music Recognition),
   licensed under AGPL-3.0. See THIRD_PARTY_LICENSES.md。」
 
+## 稀疏系統解碼頭（D012，本產品自製）
+
+- 元件：`runtime/homr-sparse/`（包裝器 `homr_sparse_wrapper.py`、混合仲裁
+  `sparse_hybrid.py`、ONNX 模型 `head_memkv.onnx`／`head_step.onnx`）。
+- 模型來源：解碼頭由本公司以**全自製合成資料**（程式化生成之 lead-sheet
+  與鋼琴譜影像＋標註，見 FINETUNE_PILOT_REPORT.md）訓練；HOMR 編碼器
+  權重凍結沿用，未以任何第三方資料集微調。合成資料之字體渲染使用
+  Verovio 內建音樂字體（Bravura／Leland／Petaluma，SIL OFL）產生訓練
+  影像，不散布字體檔本身。
+- 授權血統說明：解碼頭權重本身不含第三方訓練資料；但推論路徑仍使用
+  HOMR 編碼器、segnet 與解碼器（AGPL-3.0 權重，訓練資料含
+  Camera-PrIMuS 等），故上節 HOMR 血統風險與 D009 律師評估義務不變，
+  商業散布前仍須完成。稀疏頭為未來以自有資料重訓完整模型之第一步，
+  不宣稱已消除 HOMR 血統問題。
+- 執行方式：與 HOMR 同屬獨立子程序（包裝器以 `--no-title` 介面被呼叫，
+  內部呼叫 homr 套件）；產品本體不 import homr 程式碼，分離方式不變。
+- 模型檔（ONNX 二進位）僅存本機，不入 git 倉庫（`.gitignore` 排除）；
+  散布時須連同本授權標示一併提供。
+
 ## 其他
 
 - Tesseract OCR（Apache-2.0）：簡譜／文字 OCR，系統或隨包執行檔。

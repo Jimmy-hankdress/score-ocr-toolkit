@@ -139,6 +139,48 @@ def test_homr_missing_is_graceful(monkeypatch):
     monkeypatch.setattr(homr_engine, "_status_cache", None)
 
 
+def test_sparse_wrapper_requires_models(tmp_path, monkeypatch):
+    """D012：稀疏包裝器僅在 ONNX 模型齊備時啟用，缺檔不假裝可用。"""
+    sparse_dir = tmp_path / "runtime" / "homr-sparse"
+    sparse_dir.mkdir(parents=True)
+    (sparse_dir / "homr_sparse_wrapper.py").write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(homr_engine.PATHS, "install", tmp_path)
+    assert homr_engine.find_sparse_wrapper() is None
+    (sparse_dir / "head_memkv.onnx").write_bytes(b"x")
+    assert homr_engine.find_sparse_wrapper() is None
+    (sparse_dir / "head_step.onnx").write_bytes(b"x")
+    found = homr_engine.find_sparse_wrapper()
+    assert found is not None and found.name == "homr_sparse_wrapper.py"
+
+
+def test_detect_falls_back_when_sparse_help_fails(tmp_path, monkeypatch):
+    """D012：稀疏包裝器 --help 失敗時回退一般 HOMR，不宣告整體不可用。"""
+    sparse = tmp_path / "homr_sparse_wrapper.py"
+    sparse.write_text("# stub\n", encoding="utf-8")
+    plain = tmp_path / "homr"
+    plain.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(homr_engine, "_homr_candidates", lambda: [sparse, plain])
+    monkeypatch.setattr(homr_engine, "_status_cache", None)
+
+    class _Proc:
+        def __init__(self, rc, out):
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = ""
+
+    def fake_run(argv, **_kw):
+        if any("homr_sparse_wrapper.py" in a for a in argv):
+            return _Proc(1, "")
+        return _Proc(0, "usage: homr [--no-title] image")
+
+    monkeypatch.setattr(homr_engine.subprocess, "run", fake_run)
+    status = homr_engine.detect_homr(refresh=True)
+    assert status.available is True
+    assert status.path == str(plain)
+    assert status.sparse_head is False
+    monkeypatch.setattr(homr_engine, "_status_cache", None)
+
+
 def _note(step, octave, dur=4):
     return (f"<note><pitch><step>{step}</step><octave>{octave}</octave></pitch>"
             f"<duration>{dur}</duration><voice>1</voice><type>quarter</type></note>")
